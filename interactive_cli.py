@@ -1,6 +1,6 @@
 import sys
-import threading
 import time
+import socket
 from warehouse_node import WarehouseNode
 
 
@@ -101,9 +101,11 @@ class InteractiveCLI:
             product_id = parts[1].upper()
             try:
                 quantity = int(parts[2])
-                with self.node.inventory_lock:
-                    self.node.inventory[product_id] = quantity
-                print(f"Set {product_id} stock to {quantity}")
+                if quantity < 0:
+                    print("Quantity must be zero or positive")
+                    return
+                self.node.set_stock(product_id, quantity, reason="cli_set")
+                print(f"Set {product_id} stock to {quantity} (cluster-wide)")
             except ValueError:
                 print("Invalid quantity")
         
@@ -208,28 +210,83 @@ class InteractiveCLI:
 def main():
     print("Starting interactive warehouse management console...")
     
-    if len(sys.argv) < 2:
-        print("\nUsage: python3 interactive_cli.py <port> [bootstrap_host] [bootstrap_port]")
-        print("  port:           Port for this node (e.g., 5000)")
-        print("  bootstrap_host: Optional bootstrap node host (default: 127.0.0.1)")
-        print("  bootstrap_port: Optional bootstrap node port")
+    def print_usage_and_exit():
+        print("\nUsage:")
+        print("  python3 interactive_cli.py <port> [bootstrap_host] [bootstrap_port]")
+        print("  python3 interactive_cli.py <bind_host> <port> [bootstrap_host] [bootstrap_port] [advertise_host]")
         print("\nExamples:")
-        print("  python3 interactive_cli.py 5000                    # Bootstrap node")
-        print("  python3 interactive_cli.py 5001 127.0.0.1 5000     # Join existing cluster")
+        print("  python3 interactive_cli.py 5000")
+        print("  python3 interactive_cli.py 5001 127.0.0.1 5000")
+        print("  python3 interactive_cli.py 0.0.0.0 5000")
+        print("  python3 interactive_cli.py 0.0.0.0 5001 10.0.0.5 5000 10.0.0.7")
         sys.exit(1)
-    
-    port = int(sys.argv[1])
-    host = "127.0.0.1"
+
+    def resolve_advertise_host(bind_host: str, bootstrap_host: str, explicit: str):
+        if explicit:
+            return explicit
+        if bind_host not in {"0.0.0.0", "::"}:
+            return bind_host
+
+        target = bootstrap_host or "8.8.8.8"
+        try:
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            probe.connect((target, 80))
+            detected = probe.getsockname()[0]
+            probe.close()
+            if detected and detected != "0.0.0.0":
+                return detected
+        except Exception:
+            pass
+        return "127.0.0.1"
+
+    args = sys.argv[1:]
+    if not args:
+        print_usage_and_exit()
+
+    bind_host = "127.0.0.1"
+    arg_idx = 0
+    if args[0].isdigit():
+        try:
+            port = int(args[0])
+        except ValueError:
+            print_usage_and_exit()
+        arg_idx = 1
+    else:
+        if len(args) < 2:
+            print_usage_and_exit()
+        bind_host = args[0]
+        try:
+            port = int(args[1])
+        except ValueError:
+            print_usage_and_exit()
+        arg_idx = 2
+
     warehouse_id = f"WAREHOUSE_{port}"
     
     bootstrap_host = None
     bootstrap_port = None
-    
-    if len(sys.argv) >= 4:
-        bootstrap_host = sys.argv[2]
-        bootstrap_port = int(sys.argv[3])
-    
-    node = WarehouseNode(host, port, warehouse_id)
+    advertise_host_arg = None
+
+    remaining = args[arg_idx:]
+    if len(remaining) in (2, 3):
+        bootstrap_host = remaining[0]
+        try:
+            bootstrap_port = int(remaining[1])
+        except ValueError:
+            print_usage_and_exit()
+        if len(remaining) == 3:
+            advertise_host_arg = remaining[2]
+    elif len(remaining) == 1:
+        advertise_host_arg = remaining[0]
+    elif len(remaining) != 0:
+        print_usage_and_exit()
+
+    advertise_host = resolve_advertise_host(bind_host, bootstrap_host, advertise_host_arg)
+
+    print(f"Binding to {bind_host}:{port}")
+    print(f"Advertising node as {advertise_host}:{port}")
+
+    node = WarehouseNode(bind_host, port, warehouse_id, advertise_host=advertise_host)
     node.start(bootstrap_host, bootstrap_port)
     
     time.sleep(2)

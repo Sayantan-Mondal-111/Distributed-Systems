@@ -3,15 +3,24 @@ import json
 import threading
 import time
 import uuid
-from typing import Optional, Set, Dict, Any, Callable
-from collections import defaultdict
+from typing import Optional, Set, Dict, Any
 
 
 class WarehouseNode:
-    def __init__(self, host: str, port: int, warehouse_id: str):
+    BUFFER_SIZE = 65536
+    HEARTBEAT_INTERVAL = 2.0
+    HEARTBEAT_TIMEOUT = 10.0
+    VOTE_TIMEOUT = 5.0
+    MAX_BUFFERED_MESSAGES = 1000
+    DELIVERY_GAP_TIMEOUT = 1.5
+    GAP_SYNC_COOLDOWN = 3.0
+    MAX_TRANSACTION_HISTORY = 10000
+
+    def __init__(self, host: str, port: int, warehouse_id: str, advertise_host: Optional[str] = None):
         self.host = host
+        self.advertise_host = advertise_host or host
         self.port = port
-        self.node_id = f"{host}:{port}"
+        self.node_id = f"{self.advertise_host}:{port}"
         self.warehouse_id = warehouse_id
         
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -33,9 +42,12 @@ class WarehouseNode:
         
         self.next_sequence_number = 1
         self.sequence_lock = threading.Lock()
-        self.message_buffer: Dict[int, Dict[str, Any]] = {}
-        self.next_to_deliver = 1
-        self.delivered_sequences: Set[int] = set()
+        self.message_buffer: Dict[str, Dict[int, Dict[str, Any]]] = {}
+        self.next_to_deliver_by_sender: Dict[str, int] = {}
+        self.highest_sequence_seen: Dict[str, int] = {}
+        self.sequence_wait_start: Dict[str, float] = {}
+        self.delivered_sequences: Set[str] = set()
+        self.last_gap_sync_time = 0.0
         self.buffer_lock = threading.Lock()
         
         self.active_votes: Dict[str, Dict[str, Any]] = {}
@@ -159,7 +171,7 @@ class WarehouseNode:
                 self.last_heartbeat[sender_id] = time.time()
                 print(f"[{self.node_id}] Discovered node: {sender_id}")
             
-            known_list = list(self.known_nodes)
+            known_list = list(self.known_nodes | {self.node_id})
         
         message = {
             'type': 'DISCOVERY_RESPONSE',
@@ -274,43 +286,124 @@ class WarehouseNode:
         print(f"[{self.node_id}] Multicast seq={seq_num} type={message_type} to {len(recipients)} nodes")
     
     def _handle_multicast_message(self, message: Dict[str, Any]):
- 
         seq_num = message.get('sequence_number')
-        if seq_num is None:
+        sender_id = message.get('sender_id')
+        if seq_num is None or sender_id is None:
             return
-        
+
+        message_key = f"{sender_id}#{seq_num}"
         with self.buffer_lock:
-            if seq_num in self.delivered_sequences:
+            if message_key in self.delivered_sequences:
                 return
-            
-            self.message_buffer[seq_num] = message
-            
-            if len(self.message_buffer) > 1000:
-                old_seqs = sorted(self.message_buffer.keys())[:500]
-                for s in old_seqs:
-                    del self.message_buffer[s]
-    
+
+            sender_buffer = self.message_buffer.setdefault(sender_id, {})
+            if seq_num in sender_buffer:
+                return
+
+            sender_buffer[seq_num] = message
+            prev_high = self.highest_sequence_seen.get(sender_id, 0)
+            if seq_num > prev_high:
+                self.highest_sequence_seen[sender_id] = seq_num
+
+            self._trim_message_buffer_locked()
+
+    def _trim_message_buffer_locked(self):
+        total_buffered = sum(len(sender_buf) for sender_buf in self.message_buffer.values())
+        while total_buffered > self.MAX_BUFFERED_MESSAGES:
+            sender_to_trim = None
+            max_sender_buffer = 0
+            for sender_id, sender_buf in self.message_buffer.items():
+                if len(sender_buf) > max_sender_buffer:
+                    max_sender_buffer = len(sender_buf)
+                    sender_to_trim = sender_id
+
+            if sender_to_trim is None:
+                break
+
+            sender_buf = self.message_buffer[sender_to_trim]
+            if not sender_buf:
+                del self.message_buffer[sender_to_trim]
+                continue
+
+            # Drop the farthest future message first to preserve near-term ordering.
+            seq_to_drop = max(sender_buf.keys())
+            del sender_buf[seq_to_drop]
+            total_buffered -= 1
+            print(f"[{self.node_id}] Buffer trim: dropped {sender_to_trim} seq={seq_to_drop}")
+
     def _delivery_loop(self):
 
         print(f"[{self.node_id}] Message delivery loop started")
         
         while self.running:
             time.sleep(0.1)  # Check frequently
-            
-            while True:
-                message_to_deliver = None
-                
-                with self.buffer_lock:
-                    if self.next_to_deliver in self.message_buffer:
-                        message_to_deliver = self.message_buffer[self.next_to_deliver]
-                        del self.message_buffer[self.next_to_deliver]
-                        self.delivered_sequences.add(self.next_to_deliver)
-                        self.next_to_deliver += 1
-                    else:
-                        break  # No more consecutive messages
-                
-                if message_to_deliver:
-                    self._deliver_message(message_to_deliver)
+
+            should_request_sync = False
+            messages_to_deliver = []
+
+            with self.buffer_lock:
+                sender_ids = sorted(
+                    set(self.message_buffer.keys())
+                    | set(self.next_to_deliver_by_sender.keys())
+                    | set(self.highest_sequence_seen.keys())
+                )
+
+                for sender_id in sender_ids:
+                    expected = self.next_to_deliver_by_sender.get(sender_id, 1)
+                    sender_buffer = self.message_buffer.setdefault(sender_id, {})
+
+                    while True:
+                        if expected in sender_buffer:
+                            message_to_deliver = sender_buffer.pop(expected)
+                            message_key = f"{sender_id}#{expected}"
+                            self.delivered_sequences.add(message_key)
+                            expected += 1
+                            self.sequence_wait_start.pop(sender_id, None)
+                            messages_to_deliver.append(message_to_deliver)
+                            continue
+
+                        highest_seen = self.highest_sequence_seen.get(sender_id, 0)
+                        if highest_seen > expected:
+                            now = time.time()
+                            wait_start = self.sequence_wait_start.setdefault(sender_id, now)
+                            if now - wait_start >= self.DELIVERY_GAP_TIMEOUT:
+                                missing_key = f"{sender_id}#{expected}"
+                                self.delivered_sequences.add(missing_key)
+                                print(f"[{self.node_id}] Skipping missing seq={expected} from {sender_id}")
+                                expected += 1
+                                self.sequence_wait_start[sender_id] = now
+                                should_request_sync = True
+                                continue
+                        else:
+                            self.sequence_wait_start.pop(sender_id, None)
+
+                        break
+
+                    self.next_to_deliver_by_sender[sender_id] = expected
+                    if not sender_buffer:
+                        self.message_buffer.pop(sender_id, None)
+
+                stale = set()
+                for key in self.delivered_sequences:
+                    parts = key.rsplit('#', 1)
+                    if len(parts) == 2:
+                        sid, seq_str = parts
+                        try:
+                            seq = int(seq_str)
+                        except ValueError:
+                            continue
+                        if seq < self.next_to_deliver_by_sender.get(sid, 1):
+                            stale.add(key)
+                self.delivered_sequences -= stale
+
+            for message_to_deliver in messages_to_deliver:
+                self._deliver_message(message_to_deliver)
+
+            if should_request_sync:
+                now = time.time()
+                if now - self.last_gap_sync_time >= self.GAP_SYNC_COOLDOWN:
+                    self.last_gap_sync_time = now
+                    self.synchronize_inventory()
         
         print(f"[{self.node_id}] Message delivery loop stopped")
     
@@ -328,6 +421,8 @@ class WarehouseNode:
         
         if msg_type == 'INVENTORY_UPDATE':
             self._handle_inventory_update(payload, sender_id)
+        elif msg_type == 'INVENTORY_SET':
+            self._handle_inventory_set(payload, sender_id)
         elif msg_type == 'INVENTORY_SYNC_REQUEST':
             self._handle_sync_request(payload, sender_id)
         elif msg_type == 'INVENTORY_SYNC_RESPONSE':
@@ -350,6 +445,11 @@ class WarehouseNode:
                 'start_time': time.time(),
                 'completed': False
             }
+
+        if not participants:
+            self._complete_vote(vote_id, True)
+            print(f"[{self.node_id}] Initiated vote {vote_id} with 0 participants (auto-approved)")
+            return vote_id
         
         # Send vote requests
         message = {
@@ -399,6 +499,8 @@ class WarehouseNode:
     
     def _handle_vote_response(self, vote_id: str, voter_id: str, vote: bool):
         """Process vote response and check for quorum."""
+        final_result: Optional[bool] = None
+
         with self.votes_lock:
             if vote_id not in self.active_votes:
                 return
@@ -418,9 +520,12 @@ class WarehouseNode:
             
             # Approved?
             if approve_votes >= quorum_size:
-                self._complete_vote(vote_id, True)
+                final_result = True
             elif (total_participants - total_votes + approve_votes) < quorum_size:
-                self._complete_vote(vote_id, False)
+                final_result = False
+
+        if final_result is not None:
+            self._complete_vote(vote_id, final_result)
     
     def _complete_vote(self, vote_id: str, result: bool):
         with self.votes_lock:
@@ -439,11 +544,15 @@ class WarehouseNode:
     
     def _vote_timeout(self, vote_id: str):
         time.sleep(self.VOTE_TIMEOUT)
-        
+
+        should_fail = False
         with self.votes_lock:
             if vote_id in self.active_votes and not self.active_votes[vote_id]['completed']:
                 print(f"[{self.node_id}] Vote {vote_id} timed out")
-                self._complete_vote(vote_id, False)
+                should_fail = True
+
+        if should_fail:
+            self._complete_vote(vote_id, False)
     
     
     def update_inventory(self, product_id: str, quantity_change: int) -> bool:
@@ -469,16 +578,18 @@ class WarehouseNode:
                 'source_node': self.node_id,
                 'timestamp': time.time()
             })
-            
+            if len(self.transaction_history) > self.MAX_TRANSACTION_HISTORY:
+                self.transaction_history = self.transaction_history[-self.MAX_TRANSACTION_HISTORY:]
+
             print(f"[{self.node_id}] Updated {product_id}: {current} -> {new_stock} ({quantity_change:+d})")
-        
+
         payload = {
             'product_id': product_id,
             'quantity_change': quantity_change,
             'transaction_id': transaction_id,
             'source_node': self.node_id
         }
-        
+
         self._multicast_message('INVENTORY_UPDATE', payload)
         return True
     
@@ -510,7 +621,9 @@ class WarehouseNode:
                 'source_node': source_node,
                 'timestamp': time.time()
             })
-            
+            if len(self.transaction_history) > self.MAX_TRANSACTION_HISTORY:
+                self.transaction_history = self.transaction_history[-self.MAX_TRANSACTION_HISTORY:]
+
             print(f"[{self.node_id}] Applied update from {source_node}: {product_id} {current} -> {new_stock}")
     
     def query_inventory(self, product_id: str) -> int:
@@ -522,10 +635,60 @@ class WarehouseNode:
             return self.inventory.copy()
     
     def set_stock(self, product_id: str, quantity: int, reason: str = "manual"):
+        transaction_id = str(uuid.uuid4())
+
         with self.inventory_lock:
             old = self.inventory.get(product_id, 0)
             self.inventory[product_id] = quantity
+            self.transaction_history.append({
+                'transaction_id': transaction_id,
+                'product_id': product_id,
+                'quantity_change': quantity - old,
+                'old_stock': old,
+                'new_stock': quantity,
+                'source_node': self.node_id,
+                'timestamp': time.time()
+            })
+            if len(self.transaction_history) > self.MAX_TRANSACTION_HISTORY:
+                self.transaction_history = self.transaction_history[-self.MAX_TRANSACTION_HISTORY:]
             print(f"[{self.node_id}] Set {product_id} to {quantity} (was {old}, reason: {reason})")
+
+        payload = {
+            'product_id': product_id,
+            'new_quantity': quantity,
+            'transaction_id': transaction_id,
+            'source_node': self.node_id,
+            'reason': reason
+        }
+        self._multicast_message('INVENTORY_SET', payload)
+
+    def _handle_inventory_set(self, payload: dict, sender_id: str):
+        product_id = payload.get('product_id')
+        new_quantity = payload.get('new_quantity')
+        transaction_id = payload.get('transaction_id')
+        source_node = payload.get('source_node')
+
+        if source_node == self.node_id:
+            return
+
+        if product_id is None or new_quantity is None:
+            return
+
+        with self.inventory_lock:
+            old = self.inventory.get(product_id, 0)
+            self.inventory[product_id] = new_quantity
+            self.transaction_history.append({
+                'transaction_id': transaction_id,
+                'product_id': product_id,
+                'quantity_change': new_quantity - old,
+                'old_stock': old,
+                'new_stock': new_quantity,
+                'source_node': source_node,
+                'timestamp': time.time()
+            })
+            if len(self.transaction_history) > self.MAX_TRANSACTION_HISTORY:
+                self.transaction_history = self.transaction_history[-self.MAX_TRANSACTION_HISTORY:]
+            print(f"[{self.node_id}] Applied set from {source_node}: {product_id} {old} -> {new_quantity}")
     
     def synchronize_inventory(self):
         payload = {'requester_id': self.node_id}
@@ -576,7 +739,8 @@ class WarehouseNode:
             transactions = len(self.transaction_history)
         
         with self.buffer_lock:
-            buffer_size = len(self.message_buffer)
+            buffer_size = sum(len(sender_buf) for sender_buf in self.message_buffer.values())
+            next_to_deliver = self.next_to_deliver_by_sender.copy()
         
         return {
             'node_id': self.node_id,
@@ -591,7 +755,7 @@ class WarehouseNode:
             },
             'multicast': {
                 'next_sequence_number': self.next_sequence_number,
-                'next_to_deliver': self.next_to_deliver,
+                'next_to_deliver': next_to_deliver,
                 'buffer_size': buffer_size
             }
         }
@@ -600,13 +764,14 @@ class WarehouseNode:
     def _process_message(self, message: dict, sender_host: str, sender_port: int):
  
         msg_type = message.get('type')
-        sender_id = f"{sender_host}:{sender_port}"
-        
-        if 'vector_clock' in message:
+        sender_id = message.get('sender_id') or f"{sender_host}:{sender_port}"
+
+        if msg_type != 'MULTICAST_MESSAGE' and 'vector_clock' in message:
             self._update_clock(message['vector_clock'])
         
         if msg_type == 'DISCOVERY_REQUEST':
-            self._handle_discovery_request(sender_id, sender_host, sender_port)
+            reply_host, reply_port = sender_id.rsplit(':', 1)
+            self._handle_discovery_request(sender_id, reply_host, int(reply_port))
         
         elif msg_type == 'DISCOVERY_RESPONSE':
             known_nodes = message.get('known_nodes', [])
@@ -628,7 +793,7 @@ class WarehouseNode:
         
         elif msg_type == 'VOTE_RESPONSE':
             vote_id = message.get('vote_id')
-            voter_id = sender_id
+            voter_id = message.get('voter_id') or sender_id
             vote = message.get('vote')
             self._handle_vote_response(vote_id, voter_id, vote)
         
